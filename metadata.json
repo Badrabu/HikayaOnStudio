@@ -1,0 +1,8 @@
+{
+  "name": "Hikayah Studio",
+  "description": "Cinematic 14-scene bilingual Arabic and English documentary storyboard studio for Quranic and Prophetic parables, with structured Gemini output, YouTube Shorts extraction, and voiceover audition.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
