@@ -15,6 +15,8 @@ import {
   withRetry,
 } from './services/storyboardService.ts';
 import { StoryFileValidationError, textToStoryFile } from './services/storyFileService.ts';
+import { reviewStill } from './services/stillReviewService.ts';
+import { shotCardSchema } from './src/types/shotCard.ts';
 import {
   type StoryContext,
   type StoryPacingMode,
@@ -777,6 +779,45 @@ async function startServer() {
         model: IMAGE_GENERATION_MODEL,
         provider: 'gemini',
       });
+    } catch (err) {
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message, retryable: mapped.retryable });
+    }
+  });
+
+  app.post('/api/media/review-still', async (req, res) => {
+    try {
+      const { imageDataUrl, shotCard, attempts } = req.body as {
+        imageDataUrl?: string;
+        shotCard?: unknown;
+        attempts?: number;
+      };
+      const used = Number.isFinite(attempts) ? Number(attempts) : 0;
+      if (used >= 2) {
+        res.status(409).json({
+          error: 'This still already had its check and one follow-up. Edit the prompt before checking again.',
+        });
+        return;
+      }
+      if (typeof imageDataUrl !== 'string' || !imageDataUrl.startsWith('data:image/')) {
+        res.status(400).json({ error: 'A generated still is required before the check.' });
+        return;
+      }
+      if (imageDataUrl.length > 8_000_000) {
+        res.status(413).json({ error: 'This still is too large to send for a check.' });
+        return;
+      }
+      const card = shotCardSchema.safeParse(shotCard);
+      if (!card.success) {
+        res.status(422).json({ error: 'Write the shot prompt before checking the still.' });
+        return;
+      }
+      const { base64, detectedMime } = stripDataUrlPrefix(imageDataUrl);
+      const review = await reviewStill(
+        { data: base64, mimeType: detectedMime || 'image/png' },
+        card.data
+      );
+      res.json({ ...review, attempts: used + 1 });
     } catch (err) {
       const mapped = mapGeminiError(err);
       res.status(mapped.status).json({ error: mapped.message, retryable: mapped.retryable });

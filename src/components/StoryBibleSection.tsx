@@ -48,6 +48,7 @@ interface StoryBibleSectionProps {
   onGenerateAnchor: (item: AnchorSubjectItem) => Promise<void>;
   onGenerateAllAnchors: () => Promise<void>;
   onCancelAnchorBatch: () => void;
+  onLockCharacter: (characterId: string, visualTraits: string) => void;
 }
 
 function formatSubjectTypeLabel(type: string): string {
@@ -68,10 +69,12 @@ export function StoryBibleSection({
   onGenerateAnchor,
   onGenerateAllAnchors,
   onCancelAnchorBatch,
+  onLockCharacter,
 }: StoryBibleSectionProps) {
   const [isExpanded, setIsExpanded] = useState(true);
   const [copiedId, setCopiedId] = useState<string | null>(null);
   const [downloadingId, setDownloadingId] = useState<string | null>(null);
+  const [traitDrafts, setTraitDrafts] = useState<Record<string, string>>({});
 
   if (!storyBible) return null;
 
@@ -301,9 +304,33 @@ export function StoryBibleSection({
                             {character.name}
                           </h3>
 
-                          <p className="mt-1.5 text-xs leading-relaxed text-[#C9C6BE]">
-                            {character.visual_traits}
-                          </p>
+                          <label className="mt-1.5 block text-[11px] text-[#9B9CA8]" htmlFor={`traits-${character.id}`}>
+                            {character.description_locked ? 'Locked description' : 'Description'}
+                          </label>
+                          <textarea
+                            id={`traits-${character.id}`}
+                            value={traitDrafts[character.id] ?? character.visual_traits}
+                            onChange={(event) =>
+                              setTraitDrafts((prev) => ({
+                                ...prev,
+                                [character.id]: event.target.value,
+                              }))
+                            }
+                            rows={3}
+                            className="mt-1 w-full rounded-lg border border-white/[0.1] bg-[#121520] px-2.5 py-2 text-xs leading-relaxed text-[#F3EFE6] focus:border-[#D99B26] focus:outline-none"
+                          />
+                          <button
+                            type="button"
+                            onClick={() =>
+                              onLockCharacter(
+                                character.id,
+                                traitDrafts[character.id] ?? character.visual_traits
+                              )
+                            }
+                            className="mt-2 rounded-lg border border-[#D99B26]/50 px-2.5 py-1.5 text-xs font-medium text-[#E8B24B] hover:bg-[#D99B26]/10 cursor-pointer"
+                          >
+                            Lock description
+                          </button>
 
                           <p className="mt-2.5 border-t border-white/[0.06] pt-2.5 font-mono text-[11px] leading-relaxed text-[#9B9CA8]">
                             {character.reference_prompt}

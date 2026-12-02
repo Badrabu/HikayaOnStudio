@@ -51,6 +51,7 @@ import { StoryFilePanel } from './components/StoryFilePanel';
 import { AnimaticPlayer } from './components/AnimaticPlayer';
 import { SceneCard } from './components/SceneCard';
 import { applyCameraPlan } from './media/shotDirector';
+import { applyPromptDirector, reviseCharacterDescription } from './media/promptDirector';
 import { SceneLightbox } from './components/SceneLightbox';
 import { ShortsCutView } from './components/ShortsCutView';
 import {
@@ -1084,6 +1085,35 @@ export default function App() {
     }
   };
 
+  const handleWritePrompts = async () => {
+    const result = await applyPromptDirector(storyboard);
+    setStoryboard(result.storyboard);
+    if (result.blocked.length > 0) {
+      setToastError(result.blocked.join(' '));
+    }
+  };
+
+  const handleWriteOnePrompt = async (sceneNumber: number) => {
+    const result = await applyPromptDirector(storyboard);
+    const written = result.storyboard.scenes.find((scene) => scene.scene_number === sceneNumber);
+    if (!written) return;
+    setStoryboard((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((scene) => (scene.scene_number === sceneNumber ? written : scene)),
+    }));
+    const blocked = result.blocked.find((line) => line.startsWith(`Scene ${sceneNumber}:`));
+    if (blocked) setToastError(blocked);
+  };
+
+  const handleLockCharacter = async (characterId: string, visualTraits: string) => {
+    const result = await reviseCharacterDescription(storyboard, characterId, visualTraits);
+    if (!result.ok) {
+      setToastError(result.error);
+      return;
+    }
+    setStoryboard(result.storyboard);
+  };
+
   const handleRefineScene = async (scene: StoryboardScene, instruction: string) => {
     const { prevScene, nextScene } = getAdjacentScenesForApi(scene.scene_number);
     const response = await fetch('/api/storyboard/refine-scene', {
@@ -1373,6 +1403,9 @@ export default function App() {
                 onGenerateAnchor={handleGenerateAnchor}
                 onGenerateAllAnchors={handleGenerateAllAnchors}
                 onCancelAnchorBatch={handleCancelAnchorBatch}
+                onLockCharacter={(characterId, visualTraits) => {
+                  void handleLockCharacter(characterId, visualTraits);
+                }}
               />
 
               {/* Real Cartoon Illustration & Selectable Video Animation Pipeline Bar */}
@@ -1435,6 +1468,16 @@ export default function App() {
                       </div>
                     ) : (
                       <>
+                        <button
+                          type="button"
+                          disabled={isMediaBusy}
+                          onClick={() => {
+                            void handleWritePrompts();
+                          }}
+                          className="inline-flex items-center gap-1.5 rounded-lg border border-white/[0.14] px-4 py-2 text-xs font-semibold text-[#F3EFE6] transition-colors hover:bg-white/[0.06] whitespace-nowrap shrink-0 cursor-pointer disabled:opacity-50"
+                        >
+                          Write shot prompts
+                        </button>
                         <button
                           type="button"
                           disabled={isMediaBusy}
@@ -1801,6 +1844,9 @@ export default function App() {
                             onUpdateScene={handleUpdateScene}
                             onRefineScene={handleRefineScene}
                             onOpenLightbox={setLightboxSceneNumber}
+                            onWritePrompt={(sceneNumber) => {
+                              void handleWriteOnePrompt(sceneNumber);
+                            }}
                           />
                         ))}
                       </div>

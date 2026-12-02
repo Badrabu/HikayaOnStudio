@@ -67,6 +67,7 @@ interface SceneCardProps {
   onUpdateScene: (updated: StoryboardScene) => void;
   onRefineScene: (scene: StoryboardScene, instruction: string) => Promise<void>;
   onOpenLightbox: (sceneNumber: number) => void;
+  onWritePrompt: (sceneNumber: number) => void;
 }
 
 export function SceneCard({
@@ -95,6 +96,7 @@ export function SceneCard({
   onUpdateScene,
   onRefineScene,
   onOpenLightbox,
+  onWritePrompt,
 }: SceneCardProps) {
   const [copiedPrompt, setCopiedPrompt] = useState(false);
   const [copiedMotion, setCopiedMotion] = useState(false);
@@ -104,6 +106,8 @@ export function SceneCard({
   const [isRevising, setIsRevising] = useState(false);
   const [reviseError, setReviseError] = useState<string | null>(null);
   const [imgFailed, setImgFailed] = useState(false);
+  const [isCheckingStill, setIsCheckingStill] = useState(false);
+  const [stillCheckError, setStillCheckError] = useState<string | null>(null);
   const [mediaViewMode, setMediaViewMode] = useState<'video' | 'still'>('video');
 
   useEffect(() => {
@@ -710,6 +714,98 @@ export function SceneCard({
                   {scene.split_suggestion}
                 </div>
               )}
+            </div>
+
+            <div className="border-t border-white/[0.07] pt-3.5">
+              <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                <span className="font-medium text-[#E8B24B]">
+                  Shot card
+                  {scene.prompt_stale ? ' · stale' : ''}
+                </span>
+                <span className="text-[#9B9CA8]">
+                  {getAnimationEngineOption(scene.animation_engine || defaultAnimationEngine).costLabel}
+                  {scene.prompt_version ? ` · ${scene.prompt_version}` : ''}
+                </span>
+              </div>
+              {scene.shot_card ? (
+                <p className="mt-1.5 text-xs leading-relaxed text-[#D5D0C5]">
+                  {scene.shot_card.shotSize.replaceAll('_', ' ')} · {scene.shot_card.lensMm}mm ·{' '}
+                  {scene.shot_card.cameraMove}
+                  {scene.shot_card.hero ? ` · hero ${scene.shot_card.durationSec}s` : ' · still move'}
+                  {scene.shot_card.wardrobe.length
+                    ? ` · ${scene.shot_card.wardrobe.join(' ')}`
+                    : ''}
+                </p>
+              ) : (
+                <p className="mt-1.5 text-xs text-[#9B9CA8]">
+                  Write the shot prompt before generating this still. Locked lines are copied as written.
+                </p>
+              )}
+              {scene.prompt_note && (
+                <p className="mt-1.5 text-xs text-amber-200">{scene.prompt_note}</p>
+              )}
+              <div className="mt-2 flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={() => onWritePrompt(scene.scene_number)}
+                  disabled={scene.prompt_locked}
+                  className="rounded-lg border border-white/[0.12] px-2.5 py-1.5 text-xs text-[#F3EFE6] hover:bg-white/[0.06] cursor-pointer disabled:opacity-50"
+                >
+                  {scene.prompt_locked ? 'Prompt locked' : 'Write this prompt'}
+                </button>
+                {scene.artwork_url && scene.shot_card && (
+                  <button
+                    type="button"
+                    disabled={isCheckingStill || (scene.vision_attempts || 0) >= 2}
+                    onClick={() => {
+                      setIsCheckingStill(true);
+                      setStillCheckError(null);
+                      void fetch('/api/media/review-still', {
+                        method: 'POST',
+                        headers: { 'Content-Type': 'application/json' },
+                        body: JSON.stringify({
+                          imageDataUrl: scene.artwork_url,
+                          shotCard: scene.shot_card,
+                          attempts: scene.vision_attempts || 0,
+                        }),
+                      })
+                        .then(async (response) => {
+                          const payload = (await response.json()) as {
+                            pass?: boolean;
+                            reasons?: string[];
+                            attempts?: number;
+                            error?: string;
+                          };
+                          if (!response.ok || typeof payload.pass !== 'boolean') {
+                            throw new Error(payload.error || 'The still check failed.');
+                          }
+                          onUpdateScene({
+                            ...scene,
+                            vision_pass: payload.pass,
+                            vision_reasons: payload.reasons || [],
+                            vision_attempts: payload.attempts || (scene.vision_attempts || 0) + 1,
+                          });
+                        })
+                        .catch((error: unknown) => {
+                          setStillCheckError(
+                            error instanceof Error ? error.message : 'The still check failed.'
+                          );
+                        })
+                        .finally(() => setIsCheckingStill(false));
+                    }}
+                    className="rounded-lg border border-[#D99B26]/50 px-2.5 py-1.5 text-xs text-[#E8B24B] hover:bg-[#D99B26]/10 cursor-pointer disabled:opacity-50"
+                  >
+                    {isCheckingStill ? 'Checking still...' : 'Check this still'}
+                  </button>
+                )}
+              </div>
+              {typeof scene.vision_pass === 'boolean' && (
+                <p className={`mt-1.5 text-xs ${scene.vision_pass ? 'text-emerald-300' : 'text-amber-200'}`}>
+                  {scene.vision_pass ? 'Still matches the shot card.' : 'Still needs another look.'}{' '}
+                  {(scene.vision_reasons || []).join(' ')}
+                </p>
+              )}
+              {stillCheckError && <p className="mt-1.5 text-xs text-red-300">{stillCheckError}</p>}
             </div>
 
             {/* Visual Prompt Block */}

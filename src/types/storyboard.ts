@@ -1,3 +1,5 @@
+import type { ShotCard } from './shotCard.ts';
+
 export const STYLE_LOCK =
   'Warm Levantine painterly 2D cartoon animation style, terracotta sandstone, lapis twilight skies, burnished gold lantern light, rich textures, cinematic 16:9 composition, no text, no watermarks.';
 
@@ -116,6 +118,8 @@ export interface StoryBibleCharacter {
   name: string;
   subject_type: StoryBibleCharacterSubjectType;
   visual_traits: string;
+  /** When set, later prompt steps must copy visual_traits word for word. */
+  description_locked?: boolean;
   reference_prompt: string;
   anchor_filename: string;
   reference_image_url?: string;
@@ -162,6 +166,18 @@ export interface StoryboardScene {
   camera_move?: CameraMove;
   /** When set, camera planning will not rewrite this scene's motion prompt. */
   prompt_locked?: boolean;
+  /** Shot card and final prompts from the prompt director. */
+  shot_card?: ShotCard;
+  prompt_version?: string;
+  prompt_dialect?: string;
+  /** Image prompt before the first prompt-director pass, kept for comparison. */
+  prompt_basic_image?: string;
+  /** The locked character line changed after this shot was written. */
+  prompt_stale?: boolean;
+  prompt_note?: string;
+  vision_pass?: boolean;
+  vision_reasons?: string[];
+  vision_attempts?: number;
   reverence_note: string;
   present_entities?: string[];
   is_hero_clip?: boolean;
