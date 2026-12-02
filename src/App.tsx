@@ -1253,7 +1253,7 @@ export default function App() {
                 aria-hidden="true"
               />
               <div className="space-y-1">
-                <div className="font-semibold text-red-200">Gemini Media API Error</div>
+                <div className="font-semibold text-red-200">Studio Media Notice</div>
                 <p className="leading-relaxed text-red-100/90">{toastError}</p>
               </div>
             </div>

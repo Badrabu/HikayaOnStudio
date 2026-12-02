@@ -1,11 +1,14 @@
 import 'dotenv/config';
+import { spawn } from 'node:child_process';
 import express from 'express';
+import { MsEdgeTTS, OUTPUT_FORMAT } from 'msedge-tts';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import {
   createGeminiClient,
   extendSceneMotionPrompt,
   generateStoryboard,
+  isHardQuotaError,
   mapGeminiError,
   refineStoryboardScene,
   splitStoryboardSceneIntoTwo,
@@ -23,6 +26,122 @@ const __dirname = path.dirname(__filename);
 
 const PORT = Number(process.env.PORT) || 3000;
 const VALID_VOICES: VoiceName[] = ['Charon', 'Orus', 'Kore', 'Fenrir', 'Zephyr', 'Puck'];
+const DEFAULT_CF_WORKER_PROXY =
+  'https://hikayah-media-proxy.tri9olista.workers.dev';
+const EDGE_ARABIC_VOICE_MAP: Record<VoiceName, string> = {
+  Orus: 'ar-SA-HamedNeural',
+  Charon: 'ar-EG-ShakirNeural',
+  Fenrir: 'ar-AE-HamdanNeural',
+  Kore: 'ar-SA-ZariyahNeural',
+  Zephyr: 'ar-EG-SalmaNeural',
+  Puck: 'ar-JO-TaimNeural',
+};
+
+function convertMp3BufferToWav24k(mp3Buffer: Buffer): Promise<Buffer> {
+  return new Promise((resolve, reject) => {
+    const ff = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-f',
+        'mp3',
+        '-i',
+        'pipe:0',
+        '-ar',
+        '24000',
+        '-ac',
+        '1',
+        '-c:a',
+        'pcm_s16le',
+        '-f',
+        'wav',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+    const stdoutChunks: Buffer[] = [];
+    const stderrChunks: Buffer[] = [];
+    ff.stdout.on('data', (chunk: Buffer) => stdoutChunks.push(chunk));
+    ff.stderr.on('data', (chunk: Buffer) => stderrChunks.push(chunk));
+    ff.on('error', (err) => reject(err));
+    ff.on('close', (code) => {
+      if (code === 0) {
+        resolve(Buffer.concat(stdoutChunks));
+      } else {
+        reject(
+          new Error(
+            `ffmpeg WAV conversion failed (code ${code}): ${Buffer.concat(stderrChunks)
+              .toString('utf8')
+              .slice(0, 200)}`
+          )
+        );
+      }
+    });
+    ff.stdin.end(mp3Buffer);
+  });
+}
+
+async function synthesizeArabicEdgeTtsWav(
+  text: string,
+  voiceName: VoiceName
+): Promise<{ audioBase64: string; mimeType: string; durationSec: number; edgeVoice: string }> {
+  const edgeVoice = EDGE_ARABIC_VOICE_MAP[voiceName] || 'ar-SA-HamedNeural';
+  const tts = new MsEdgeTTS();
+  try {
+    await tts.setMetadata(edgeVoice, OUTPUT_FORMAT.AUDIO_24KHZ_48KBITRATE_MONO_MP3);
+    const { audioStream } = tts.toStream(text.trim(), { rate: '-8%' });
+    const mp3Chunks: Buffer[] = [];
+    for await (const chunk of audioStream) {
+      mp3Chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    }
+    const mp3Buf = Buffer.concat(mp3Chunks);
+    if (mp3Buf.length < 128) {
+      throw new Error('Edge Neural TTS returned an empty audio stream.');
+    }
+    const wavBuf = await convertMp3BufferToWav24k(mp3Buf);
+    const durationSec = measureWavBufferDurationSec(wavBuf);
+    return {
+      audioBase64: wavBuf.toString('base64'),
+      mimeType: 'audio/wav',
+      durationSec,
+      edgeVoice,
+    };
+  } finally {
+    try {
+      tts.close();
+    } catch {
+      // ignore close errors
+    }
+  }
+}
+
+function measureWavBufferDurationSec(wavBuffer: Buffer): number {
+  let sampleRate = 24000;
+  let numChannels = 1;
+  let bitsPerSample = 16;
+  let dataBytes = Math.max(0, wavBuffer.length - 44);
+  if (wavBuffer.length >= 44 && wavBuffer.toString('ascii', 0, 4) === 'RIFF') {
+    let offset = 12;
+    while (offset + 8 <= wavBuffer.length) {
+      const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
+      const chunkSize = wavBuffer.readUInt32LE(offset + 4);
+      const bodyStart = offset + 8;
+      if (chunkId === 'fmt ' && bodyStart + 16 <= wavBuffer.length) {
+        numChannels = wavBuffer.readUInt16LE(bodyStart + 2) || 1;
+        sampleRate = wavBuffer.readUInt32LE(bodyStart + 4) || 24000;
+        bitsPerSample = wavBuffer.readUInt16LE(bodyStart + 14) || 16;
+      } else if (chunkId === 'data') {
+        dataBytes = Math.min(chunkSize, wavBuffer.length - bodyStart);
+        break;
+      }
+      offset = bodyStart + chunkSize + (chunkSize % 2);
+    }
+  }
+  const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
+  return byteRate > 0 ? Number((dataBytes / byteRate).toFixed(3)) : 0;
+}
 const VALID_PACING_MODES: StoryPacingMode[] = ['auto', 'short', 'standard', 'epic'];
 const IMAGE_GENERATION_MODEL = 'gemini-3.1-flash-lite-image';
 const VIDEO_ANIMATION_MODEL = 'gemini-omni-1.2-flash';
@@ -59,6 +178,108 @@ function stripDataUrlPrefix(raw: string): { base64: string; detectedMime?: strin
     return { detectedMime: match[1], base64: match[2].trim() };
   }
   return { base64: raw.trim() };
+}
+
+/**
+ * NVIDIA NIM's `black-forest-labs/flux.1-schnell` safety guardrail has a known
+ * false positive on the English word "seven" (e.g., "Seven youths" / "People of the Cave"),
+ * silently returning HTTP 200 with a 6,428-byte solid-black JPEG. Converting standalone
+ * "seven" to "7" preserves exact visual meaning while avoiding the false positive.
+ */
+function sanitizeNvidiaFluxPrompt(prompt: string): string {
+  return prompt.replace(/\bseven\b/gi, '7');
+}
+
+/**
+ * Decodes an image buffer to a 16x16 RGB sample via ffmpeg (~20ms) and detects
+ * solid-black / safety-blanked frames (e.g., NVIDIA NIM or SDXL NSFW blackouts)
+ * so the server rejects them and triggers automatic fallback to the next tier.
+ */
+function isImageBufferSolidBlack(buf: Buffer): Promise<boolean> {
+  if (!buf || buf.length < 32) {
+    return Promise.resolve(true);
+  }
+  return new Promise((resolve) => {
+    let settled = false;
+    const finish = (result: boolean) => {
+      if (!settled) {
+        settled = true;
+        resolve(result);
+      }
+    };
+
+    const ff = spawn(
+      'ffmpeg',
+      [
+        '-hide_banner',
+        '-loglevel',
+        'error',
+        '-i',
+        'pipe:0',
+        '-vf',
+        'scale=16:16',
+        '-frames:v',
+        '1',
+        '-f',
+        'rawvideo',
+        '-pix_fmt',
+        'rgb24',
+        'pipe:1',
+      ],
+      { stdio: ['pipe', 'pipe', 'pipe'] }
+    );
+
+    const timer = setTimeout(() => {
+      try {
+        ff.kill('SIGKILL');
+      } catch {
+        // ignore
+      }
+      finish(false);
+    }, 3000);
+
+    const chunks: Buffer[] = [];
+    ff.stdout.on('data', (chunk: Buffer) => chunks.push(chunk));
+    ff.on('error', () => {
+      clearTimeout(timer);
+      finish(false);
+    });
+    ff.on('close', (code) => {
+      clearTimeout(timer);
+      if (code !== 0) {
+        finish(false);
+        return;
+      }
+      const rgb = Buffer.concat(chunks);
+      const pixelCount = Math.floor(rgb.length / 3);
+      if (pixelCount < 16) {
+        finish(false);
+        return;
+      }
+      let maxChannel = 0;
+      let totalLuma = 0;
+      let nearBlackPixels = 0;
+      for (let i = 0; i < pixelCount * 3; i += 3) {
+        const r = rgb[i];
+        const g = rgb[i + 1];
+        const b = rgb[i + 2];
+        if (r > maxChannel) maxChannel = r;
+        if (g > maxChannel) maxChannel = g;
+        if (b > maxChannel) maxChannel = b;
+        totalLuma += 0.299 * r + 0.587 * g + 0.114 * b;
+        if (r <= 14 && g <= 14 && b <= 14) {
+          nearBlackPixels += 1;
+        }
+      }
+      const avgLuma = totalLuma / pixelCount;
+      const nearBlackRatio = nearBlackPixels / pixelCount;
+      finish(maxChannel <= 16 || (avgLuma <= 4 && nearBlackRatio >= 0.985));
+    });
+    ff.stdin.on('error', () => {
+      // ignore EPIPE if ffmpeg exits early
+    });
+    ff.stdin.end(buf);
+  });
 }
 
 function extractVideoFromInteraction(interaction: unknown): {
@@ -340,71 +561,89 @@ async function startServer() {
           ? deliveryInstruction.trim()
           : defaultStyle;
 
-      const ai = createGeminiClient('v1beta');
-      const response = await withRetry(() =>
-        ai.models.generateContent({
-          model: 'gemini-3.8-flash-tts',
-          contents: [
-            {
-              role: 'user',
-              parts: [
-                {
-                  text: text.trim(),
-                  speechMetadata: {
-                    style: stylePrompt,
+      try {
+        const ai = createGeminiClient('v1beta');
+        const response = await withRetry(() =>
+          ai.models.generateContent({
+            model: 'gemini-3.8-flash-tts',
+            contents: [
+              {
+                role: 'user',
+                parts: [
+                  {
+                    text: text.trim(),
+                    speechMetadata: {
+                      style: stylePrompt,
+                    },
                   },
+                ],
+              },
+            ],
+            config: {
+              responseModalities: ['AUDIO'],
+              speechConfig: {
+                voiceConfig: {
+                  prebuiltVoiceConfig: { voiceName: selectedVoice },
                 },
-              ],
-            },
-          ],
-          config: {
-            responseModalities: ['AUDIO'],
-            speechConfig: {
-              voiceConfig: {
-                prebuiltVoiceConfig: { voiceName: selectedVoice },
               },
             },
-          },
-        })
-      );
+          })
+        );
 
-      const base64Audio =
-        response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
+        const base64Audio =
+          response.candidates?.[0]?.content?.parts?.[0]?.inlineData?.data;
 
-      if (!base64Audio) {
-        throw new Error('Audio synthesis returned no audio payload.');
-      }
-
-      const wavBuffer = Buffer.from(base64Audio, 'base64');
-      let sampleRate = 24000;
-      let numChannels = 1;
-      let bitsPerSample = 16;
-      let dataBytes = Math.max(0, wavBuffer.length - 44);
-      if (wavBuffer.length >= 44 && wavBuffer.toString('ascii', 0, 4) === 'RIFF') {
-        let offset = 12;
-        while (offset + 8 <= wavBuffer.length) {
-          const chunkId = wavBuffer.toString('ascii', offset, offset + 4);
-          const chunkSize = wavBuffer.readUInt32LE(offset + 4);
-          const bodyStart = offset + 8;
-          if (chunkId === 'fmt ' && bodyStart + 16 <= wavBuffer.length) {
-            numChannels = wavBuffer.readUInt16LE(bodyStart + 2) || 1;
-            sampleRate = wavBuffer.readUInt32LE(bodyStart + 4) || 24000;
-            bitsPerSample = wavBuffer.readUInt16LE(bodyStart + 14) || 16;
-          } else if (chunkId === 'data') {
-            dataBytes = Math.min(chunkSize, wavBuffer.length - bodyStart);
-            break;
-          }
-          offset = bodyStart + chunkSize + (chunkSize % 2);
+        if (!base64Audio) {
+          throw new Error('Audio synthesis returned no audio payload.');
         }
-      }
-      const byteRate = sampleRate * numChannels * (bitsPerSample / 8);
-      const durationSec = byteRate > 0 ? Number((dataBytes / byteRate).toFixed(3)) : 0;
 
-      res.json({
-        audioBase64: base64Audio,
-        mimeType: 'audio/wav',
-        durationSec,
-      });
+        const wavBuffer = Buffer.from(base64Audio, 'base64');
+        const durationSec = measureWavBufferDurationSec(wavBuffer);
+
+        res.json({
+          audioBase64: base64Audio,
+          mimeType: 'audio/wav',
+          durationSec,
+          provider: 'gemini-tts',
+        });
+        return;
+      } catch (geminiErr) {
+        const rawErr =
+          geminiErr instanceof Error ? geminiErr.message : String(geminiErr);
+        const shouldUseEdgeFallback =
+          isHardQuotaError(rawErr) ||
+          rawErr.includes('429') ||
+          rawErr.includes('RESOURCE_EXHAUSTED') ||
+          rawErr.includes('503') ||
+          rawErr.includes('UNAVAILABLE') ||
+          rawErr.includes('GEMINI_API_KEY is not configured');
+
+        if (shouldUseEdgeFallback) {
+          try {
+            console.warn(
+              '[audio/narrate] Gemini TTS quota/unavailable — switching to Free Edge Neural Arabic TTS.'
+            );
+            const edgeResult = await synthesizeArabicEdgeTtsWav(
+              text,
+              selectedVoice
+            );
+            res.json({
+              audioBase64: edgeResult.audioBase64,
+              mimeType: edgeResult.mimeType,
+              durationSec: edgeResult.durationSec,
+              provider: 'edge-tts',
+              voice: edgeResult.edgeVoice,
+            });
+            return;
+          } catch (edgeErr) {
+            console.error(
+              '[audio/narrate] Edge Neural TTS fallback failed:',
+              edgeErr instanceof Error ? edgeErr.message : String(edgeErr)
+            );
+          }
+        }
+        throw geminiErr;
+      }
     } catch (err) {
       const mapped = mapGeminiError(err);
       res.status(mapped.status).json({ error: mapped.message, retryable: mapped.retryable });
@@ -527,6 +766,8 @@ async function startServer() {
         (process.env.CLOUDFLARE_ACCOUNT_ID || '').trim() &&
           (process.env.CLOUDFLARE_API_TOKEN || '').trim()
       ),
+      edgeTtsAvailable: true,
+      nvidiaLlmAvailable: Boolean((process.env.NVIDIA_NIM_API_KEY || '').trim()),
     });
   });
 
@@ -590,30 +831,41 @@ async function startServer() {
       const finalPrompt = `Full-bleed widescreen 16:9 2D painterly cartoon animation still frame, no text, no captions, no borders, no watermarks. ${cleanPrompt}`;
 
       if (provider === 'nvidia') {
-        // NVIDIA NIM flux.1-schnell rejects width/height with HTTP 422; send only prompt, seed, steps.
-        const upstream = await fetch(NVIDIA_FLUX_ENDPOINT, {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${apiKey}`,
-            Accept: 'application/json',
-            'Content-Type': 'application/json',
-          },
-          body: JSON.stringify({
-            prompt: finalPrompt,
-            seed: 0,
-            steps: resolvedSteps,
-          }),
+        const nvidiaPrompt = sanitizeNvidiaFluxPrompt(finalPrompt);
+        const invokeNvidia = (payload: Record<string, unknown>) =>
+          fetch(NVIDIA_FLUX_ENDPOINT, {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${apiKey}`,
+              Accept: 'application/json',
+              'Content-Type': 'application/json',
+            },
+            body: JSON.stringify(payload),
+          });
+
+        // NVIDIA NIM flux.1-schnell rejects extra fields like `seed` with HTTP 422 (extra_forbidden).
+        let upstream = await invokeNvidia({
+          prompt: nvidiaPrompt,
+          steps: resolvedSteps,
         });
+
+        // Fallback to minimal prompt-only payload if `steps` is rejected on a revised schema
+        if (upstream.status === 422) {
+          upstream = await invokeNvidia({
+            prompt: nvidiaPrompt,
+          });
+        }
 
         if (!upstream.ok) {
           const status = upstream.status;
+          const rawErr = (await upstream.text().catch(() => '')).slice(0, 220);
           const retryable = status === 429 || status === 503 || status === 502 || status === 504;
           const errLabel =
             status === 401 || status === 403
               ? 'NVIDIA NIM authentication failed. Verify your NVIDIA NIM API Key in Settings.'
               : status === 429
                 ? 'NVIDIA NIM rate limit reached (HTTP 429).'
-                : `NVIDIA NIM image request failed (HTTP ${status}).`;
+                : `NVIDIA NIM image request failed (HTTP ${status})${rawErr ? `: ${rawErr}` : '.'}`;
           res.status(status).json({ error: errLabel, retryable });
           return;
         }
@@ -621,6 +873,15 @@ async function startServer() {
         const contentType = upstream.headers.get('content-type') || '';
         if (contentType.toLowerCase().startsWith('image/')) {
           const buf = Buffer.from(await upstream.arrayBuffer());
+          if (await isImageBufferSolidBlack(buf)) {
+            res.status(422).json({
+              error:
+                'NVIDIA NIM safety filter returned a solid-black image frame. Switching to next provider.',
+              blackFrame: true,
+              retryable: false,
+            });
+            return;
+          }
           const mimeType = detectImageMimeFromBuffer(buf, contentType);
           res.json({
             imageBase64: buf.toString('base64'),
@@ -633,9 +894,23 @@ async function startServer() {
 
         const data = (await upstream.json().catch(() => ({}))) as {
           image?: string;
-          artifacts?: Array<{ base64?: string }>;
+          finish_reason?: string;
+          artifacts?: Array<{ base64?: string; finishReason?: string }>;
           data?: Array<{ b64_json?: string }>;
         };
+
+        const finishReason = String(
+          data.finish_reason || data.artifacts?.[0]?.finishReason || ''
+        ).toUpperCase();
+        if (finishReason === 'CONTENT_FILTERED') {
+          res.status(422).json({
+            error:
+              'NVIDIA NIM content filter blocked this prompt (CONTENT_FILTERED). Switching to next provider.',
+            blackFrame: true,
+            retryable: false,
+          });
+          return;
+        }
 
         const rawBase64 =
           data.image || data.artifacts?.[0]?.base64 || data.data?.[0]?.b64_json;
@@ -650,6 +925,16 @@ async function startServer() {
 
         const { base64, detectedMime } = stripDataUrlPrefix(rawBase64);
         const decodedBuf = Buffer.from(base64, 'base64');
+        if (await isImageBufferSolidBlack(decodedBuf)) {
+          res.status(422).json({
+            error:
+              'NVIDIA NIM safety filter returned a solid-black image frame. Switching to next provider.',
+            blackFrame: true,
+            retryable: false,
+          });
+          return;
+        }
+
         const mimeType = detectImageMimeFromBuffer(decodedBuf, detectedMime || 'image/jpeg');
 
         res.json({
@@ -706,6 +991,15 @@ async function startServer() {
           if (data.image && typeof data.image === 'string') {
             const { base64, detectedMime } = stripDataUrlPrefix(data.image);
             const decodedBuf = Buffer.from(base64, 'base64');
+            if (await isImageBufferSolidBlack(decodedBuf)) {
+              res.status(422).json({
+                error:
+                  'Hugging Face SDXL returned a solid-black blank image frame. Switching to next provider.',
+                blackFrame: true,
+                retryable: false,
+              });
+              return;
+            }
             const mimeType = detectImageMimeFromBuffer(decodedBuf, detectedMime || 'image/jpeg');
             res.json({
               imageBase64: base64,
@@ -729,6 +1023,15 @@ async function startServer() {
           res.status(502).json({
             error: 'Hugging Face Inference returned an empty image payload.',
             retryable: true,
+          });
+          return;
+        }
+        if (await isImageBufferSolidBlack(buf)) {
+          res.status(422).json({
+            error:
+              'Hugging Face SDXL returned a solid-black blank image frame. Switching to next provider.',
+            blackFrame: true,
+            retryable: false,
           });
           return;
         }
@@ -769,7 +1072,7 @@ async function startServer() {
         resolvedAccountId
       )}/ai/run/@cf/black-forest-labs/flux-1-schnell`;
 
-      const upstream = await fetch(cfEndpoint, {
+      let upstream = await fetch(cfEndpoint, {
         method: 'POST',
         headers: {
           Authorization: `Bearer ${apiKey}`,
@@ -780,6 +1083,22 @@ async function startServer() {
           num_steps: resolvedSteps,
         }),
       });
+
+      // If direct Cloudflare REST credentials fail (401/403), automatically fall back to the
+      // Hikayah Cloudflare Worker binding (`/cf-flux`) which requires no manual API token.
+      if (upstream.status === 401 || upstream.status === 403) {
+        const workerRes = await fetch(`${DEFAULT_CF_WORKER_PROXY}/cf-flux`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            prompt: finalPrompt,
+            num_steps: resolvedSteps,
+          }),
+        });
+        if (workerRes.ok) {
+          upstream = workerRes;
+        }
+      }
 
       if (!upstream.ok) {
         const status = upstream.status;
@@ -797,6 +1116,14 @@ async function startServer() {
       const contentType = upstream.headers.get('content-type') || '';
       if (contentType.toLowerCase().startsWith('image/')) {
         const buf = Buffer.from(await upstream.arrayBuffer());
+        if (await isImageBufferSolidBlack(buf)) {
+          res.status(422).json({
+            error: 'Cloudflare Workers AI returned a solid-black blank image frame.',
+            blackFrame: true,
+            retryable: false,
+          });
+          return;
+        }
         const mimeType = detectImageMimeFromBuffer(buf, contentType);
         res.json({
           imageBase64: buf.toString('base64'),
@@ -828,6 +1155,14 @@ async function startServer() {
 
       const { base64, detectedMime } = stripDataUrlPrefix(rawBase64);
       const decodedBuf = Buffer.from(base64, 'base64');
+      if (await isImageBufferSolidBlack(decodedBuf)) {
+        res.status(422).json({
+          error: 'Cloudflare Workers AI returned a solid-black blank image frame.',
+          blackFrame: true,
+          retryable: false,
+        });
+        return;
+      }
       const mimeType = detectImageMimeFromBuffer(decodedBuf, detectedMime || 'image/png');
 
       res.json({

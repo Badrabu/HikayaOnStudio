@@ -42,11 +42,20 @@ export function FallbackApiKeysPanel({
     nvidiaEnvConfigured: boolean;
     hfEnvConfigured: boolean;
     cloudflareEnvConfigured: boolean;
+    edgeTtsAvailable: boolean;
+    nvidiaLlmAvailable: boolean;
   }>({
     nvidiaEnvConfigured: false,
     hfEnvConfigured: false,
     cloudflareEnvConfigured: false,
+    edgeTtsAvailable: true,
+    nvidiaLlmAvailable: false,
   });
+  const [workerHealth, setWorkerHealth] = useState<{
+    reachable: boolean;
+    workersAiBinding: boolean;
+    externalTtsConfigured: boolean;
+  } | null>(null);
 
   useEffect(() => {
     const stored = getFallbackImageApiKeys();
@@ -65,11 +74,38 @@ export function FallbackApiKeysPanel({
           nvidiaEnvConfigured: Boolean(data.nvidiaEnvConfigured),
           hfEnvConfigured: Boolean(data.hfEnvConfigured),
           cloudflareEnvConfigured: Boolean(data.cloudflareEnvConfigured),
+          edgeTtsAvailable: data.edgeTtsAvailable !== false,
+          nvidiaLlmAvailable: Boolean(data.nvidiaLlmAvailable),
         });
       })
       .catch(() => {
         // Ignore optional status check errors
       });
+
+    if (stored.proxyUrl) {
+      fetch(`${stored.proxyUrl}/`)
+        .then((res) => (res.ok ? res.json() : null))
+        .then((data) => {
+          if (!active || !data) return;
+          const cfg = (data.configured || {}) as Record<string, unknown>;
+          setWorkerHealth({
+            reachable: Boolean(data.ok),
+            workersAiBinding: Boolean(cfg.workersAiBinding),
+            externalTtsConfigured: Boolean(
+              cfg.elevenLabsTts || cfg.openAiTts || cfg.customTtsUrl
+            ),
+          });
+        })
+        .catch(() => {
+          if (active) {
+            setWorkerHealth({
+              reachable: false,
+              workersAiBinding: false,
+              externalTtsConfigured: false,
+            });
+          }
+        });
+    }
 
     return () => {
       active = false;
@@ -221,6 +257,24 @@ export function FallbackApiKeysPanel({
             </div>
           </div>
         </div>
+
+        {/* Zero-Quota Failover Coverage Strip */}
+        <div className="mt-3 flex flex-wrap items-center gap-x-4 gap-y-1.5 border-t border-white/[0.06] pt-2.5 text-[11px] text-[#9B9CA8]">
+          <span>
+            <strong className="text-emerald-300">Audio TTS:</strong>{' '}
+            {workerHealth?.externalTtsConfigured
+              ? 'Worker TTS + Free Edge Neural WAV'
+              : 'Free Edge Neural Arabic WAV (auto-fallback)'}
+          </span>
+          <span>
+            <strong className="text-emerald-300">Video:</strong> Local 2.5D Motion ($0 auto-fallback)
+          </span>
+          {envStatus.nvidiaLlmAvailable && (
+            <span>
+              <strong className="text-emerald-300">Storyboard LLM:</strong> NVIDIA Llama 3.3 70B backup
+            </span>
+          )}
+        </div>
       </div>
 
       {/* Media & TTS Proxy URL */}
@@ -235,8 +289,18 @@ export function FallbackApiKeysPanel({
           </label>
           <div className="flex items-center gap-2">
             {activeProxyUrl && (
-              <span className="text-[11px] font-medium text-emerald-300">
-                Proxy Active
+              <span
+                className={`text-[11px] font-medium ${
+                  workerHealth && !workerHealth.reachable
+                    ? 'text-amber-300'
+                    : 'text-emerald-300'
+                }`}
+              >
+                {workerHealth?.workersAiBinding
+                  ? 'Worker Online · CF AI Ready'
+                  : workerHealth && !workerHealth.reachable
+                    ? 'Proxy Unreachable (using local)'
+                    : 'Proxy Active'}
               </span>
             )}
             {proxyUrlInput.trim() !== DEFAULT_PROXY_URL && (
@@ -314,7 +378,7 @@ export function FallbackApiKeysPanel({
             </button>
           </div>
           <p className="mt-1 text-[11px] text-[#9B9CA8]">
-            Calls <span className="font-mono text-[#D5D0C5]">black-forest-labs/flux.1-schnell</span> (<span className="font-mono">seed: 0, steps: 4</span>).
+            Calls <span className="font-mono text-[#D5D0C5]">black-forest-labs/flux.1-schnell</span> (<span className="font-mono">steps: 4</span>).
           </p>
         </div>
 

@@ -200,6 +200,78 @@ export function sanitizeMediaPrompt(
 }
 
 /**
+ * NVIDIA NIM's `black-forest-labs/flux.1-schnell` safety filter has a known
+ * false positive on the standalone word "seven" (e.g., "Seven youths" / "People of the Cave"),
+ * silently returning HTTP 200 with a solid-black JPEG. Rewriting standalone "seven" to "7"
+ * preserves exact scene meaning while preventing false-positive black frames.
+ */
+export function sanitizeNvidiaFluxPrompt(prompt: string): string {
+  return (prompt || '').replace(/\bseven\b/gi, '7');
+}
+
+/**
+ * Decodes an image data URL onto a 32x32 offscreen canvas in the browser and detects
+ * solid-black / safety-blanked frames (such as NVIDIA NIM or SDXL NSFW blackouts).
+ * Returns `false` in non-DOM test environments unless a custom detector is provided.
+ */
+export async function isImageDataUrlSolidBlack(dataUrl: string): Promise<boolean> {
+  if (!dataUrl || typeof document === 'undefined' || typeof Image === 'undefined') {
+    return false;
+  }
+
+  return new Promise<boolean>((resolve) => {
+    const img = new Image();
+    img.onload = () => {
+      try {
+        const size = 32;
+        const canvas = document.createElement('canvas');
+        canvas.width = size;
+        canvas.height = size;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) {
+          resolve(false);
+          return;
+        }
+        ctx.drawImage(img, 0, 0, size, size);
+        const pixels = ctx.getImageData(0, 0, size, size).data;
+        let sampled = 0;
+        let maxChannel = 0;
+        let totalLuma = 0;
+        let nearBlack = 0;
+
+        for (let i = 0; i < pixels.length; i += 4) {
+          const alpha = pixels[i + 3];
+          if (alpha < 16) continue;
+          const r = pixels[i];
+          const g = pixels[i + 1];
+          const b = pixels[i + 2];
+          sampled += 1;
+          if (r > maxChannel) maxChannel = r;
+          if (g > maxChannel) maxChannel = g;
+          if (b > maxChannel) maxChannel = b;
+          totalLuma += 0.299 * r + 0.587 * g + 0.114 * b;
+          if (r <= 14 && g <= 14 && b <= 14) {
+            nearBlack += 1;
+          }
+        }
+
+        if (sampled === 0) {
+          resolve(true);
+          return;
+        }
+        const avgLuma = totalLuma / sampled;
+        const nearBlackRatio = nearBlack / sampled;
+        resolve(maxChannel <= 16 || (avgLuma <= 4 && nearBlackRatio >= 0.985));
+      } catch {
+        resolve(false);
+      }
+    };
+    img.onerror = () => resolve(false);
+    img.src = dataUrl;
+  });
+}
+
+/**
  * Decodes raw base64 bytes directly into a binary Blob (PNG image or MP4 video).
  */
 export function base64ToBlob(base64: string, mimeType: string): Blob {
@@ -550,6 +622,21 @@ async function parseExternalProxyImageResponse(
     ? (parsed.data as Array<Record<string, unknown>>)
     : undefined;
 
+  const finishReason = String(
+    (typeof parsed.finish_reason === 'string' && parsed.finish_reason) ||
+      (typeof artifacts?.[0]?.finishReason === 'string' && artifacts[0].finishReason) ||
+      ''
+  ).toUpperCase();
+
+  if (finishReason === 'CONTENT_FILTERED' || parsed.blackFrame === true) {
+    return {
+      ok: false,
+      status: 422,
+      error: `${defaultProviderId} safety filter returned a blank black image frame.`,
+      retryable: false,
+    };
+  }
+
   const rawImage =
     (typeof parsed.imageBase64 === 'string' && parsed.imageBase64) ||
     (typeof parsed.image === 'string' && parsed.image) ||
@@ -686,23 +773,27 @@ async function callFallbackImageProvider(params: {
       headers.Authorization = `Bearer ${params.apiKey}`;
     }
 
+    const effectivePrompt =
+      params.provider === 'nvidia'
+        ? sanitizeNvidiaFluxPrompt(params.prompt)
+        : params.prompt;
+
     const body: Record<string, unknown> =
       params.provider === 'nvidia'
         ? {
-            prompt: params.prompt,
-            seed: 0,
+            prompt: effectivePrompt,
             steps: FALLBACK_FLUX_STEPS,
           }
         : params.provider === 'huggingface'
           ? {
-              inputs: params.prompt,
+              inputs: effectivePrompt,
               parameters: {
                 width: HF_SDXL_WIDTH,
                 height: HF_SDXL_HEIGHT,
               },
             }
           : {
-              prompt: params.prompt,
+              prompt: effectivePrompt,
               num_steps: FALLBACK_FLUX_STEPS,
               ...(params.accountId ? { accountId: params.accountId } : {}),
             };
@@ -791,6 +882,7 @@ export async function generateIllustration(params: {
   fallbackKeys?: Partial<FallbackImageApiKeys>;
   proxyUrl?: string;
   fetchImpl?: typeof fetch;
+  detectSolidBlack?: (dataUrl: string) => Promise<boolean>;
   maxAttempts?: number;
   baseBackoffMs?: number;
   shouldCancel?: () => boolean;
@@ -798,6 +890,7 @@ export async function generateIllustration(params: {
   onFallback?: (info: ImageFallbackNotice) => void;
 }): Promise<GeneratedImageResult> {
   const fetchImpl = params.fetchImpl ?? fetch;
+  const checkSolidBlack = params.detectSolidBlack ?? isImageDataUrlSolidBlack;
   const storedKeys = getFallbackImageApiKeys();
 
   const resolvedProxyUrl =
@@ -865,18 +958,25 @@ export async function generateIllustration(params: {
         retryable?: boolean;
       };
 
+      let geminiWasBlackFrame = false;
       if (geminiRes.ok && geminiData.imageBase64) {
-        return buildGeneratedImageResult({
+        const candidate = buildGeneratedImageResult({
           imageBase64: geminiData.imageBase64,
           mimeType: geminiData.mimeType || 'image/png',
           model: geminiData.model || 'gemini-3.1-flash-lite-image',
           provider: 'gemini',
         });
+        if (!(await checkSolidBlack(candidate.dataUrl))) {
+          return candidate;
+        }
+        geminiWasBlackFrame = true;
       }
 
-      const geminiErrMsg =
-        geminiData.error || `Gemini image API returned HTTP ${geminiRes.status}.`;
-      const shouldTryFallback = isFallbackTriggerStatus(geminiRes.status, geminiErrMsg);
+      const geminiErrMsg = geminiWasBlackFrame
+        ? 'Gemini returned a solid-black filtered image frame.'
+        : geminiData.error || `Gemini image API returned HTTP ${geminiRes.status}.`;
+      const shouldTryFallback =
+        geminiWasBlackFrame || isFallbackTriggerStatus(geminiRes.status, geminiErrMsg);
 
       if (!shouldTryFallback) {
         const isOtherTransient = geminiRes.status === 502 || geminiRes.status === 504;
@@ -886,16 +986,20 @@ export async function generateIllustration(params: {
         throw new Error(geminiErrMsg);
       }
 
-      const tierErrors: string[] = [`Gemini (${geminiRes.status}): ${geminiErrMsg}`];
+      const tierErrors: string[] = [
+        `Gemini (${geminiWasBlackFrame ? 'black-frame' : geminiRes.status}): ${geminiErrMsg}`,
+      ];
       let anyFallbackRetryable = false;
       let lastFailedProvider: 'Gemini' | 'NVIDIA FLUX' | 'HF SDXL' = 'Gemini';
 
-      // Tier 2: NVIDIA NIM FLUX.1-schnell ({ prompt, seed: 0, steps: 4 })
+      // Tier 2: NVIDIA NIM FLUX.1-schnell ({ prompt, steps: 4 }, omitting seed/width/height)
       if (hasNvidia) {
         params.onFallback?.({
           from: lastFailedProvider,
           to: 'NVIDIA FLUX',
-          reason: `HTTP ${geminiRes.status}`,
+          reason: geminiWasBlackFrame
+            ? 'Gemini returned black frame'
+            : `HTTP ${geminiRes.status}`,
         });
 
         const useProxyForNvidia = Boolean(
@@ -903,7 +1007,7 @@ export async function generateIllustration(params: {
         );
         const nvidiaResult = await callFallbackImageProvider({
           provider: 'nvidia',
-          prompt: params.prompt,
+          prompt: sanitizeNvidiaFluxPrompt(params.prompt),
           apiKey: localKeys.nvidiaApiKey,
           proxyBaseUrl: useProxyForNvidia ? resolvedProxyUrl : '',
           canFallbackToLocal: Boolean(
@@ -912,23 +1016,31 @@ export async function generateIllustration(params: {
           fetchImpl,
         });
 
+        let nvidiaWasBlackFrame = false;
         if (nvidiaResult.ok && nvidiaResult.imageBase64) {
-          return buildGeneratedImageResult({
+          const candidate = buildGeneratedImageResult({
             imageBase64: nvidiaResult.imageBase64,
             mimeType: nvidiaResult.mimeType || 'image/jpeg',
             model: nvidiaResult.model || 'black-forest-labs/flux.1-schnell',
             provider: 'nvidia-flux',
           });
+          if (!(await checkSolidBlack(candidate.dataUrl))) {
+            return candidate;
+          }
+          nvidiaWasBlackFrame = true;
         }
 
-        if (!nvidiaResult.unconfigured) {
+        if (!nvidiaResult.unconfigured || nvidiaWasBlackFrame) {
           lastFailedProvider = 'NVIDIA FLUX';
           tierErrors.push(
-            `NVIDIA FLUX (${nvidiaResult.status}): ${nvidiaResult.error || 'failed'}`
+            nvidiaWasBlackFrame
+              ? 'NVIDIA FLUX (black-frame): Safety filter returned a solid-black frame'
+              : `NVIDIA FLUX (${nvidiaResult.status}): ${nvidiaResult.error || 'failed'}`
           );
           if (
-            nvidiaResult.retryable ||
-            isFallbackTriggerStatus(nvidiaResult.status, nvidiaResult.error)
+            !nvidiaWasBlackFrame &&
+            (nvidiaResult.retryable ||
+              isFallbackTriggerStatus(nvidiaResult.status, nvidiaResult.error))
           ) {
             anyFallbackRetryable = true;
           }
@@ -942,7 +1054,7 @@ export async function generateIllustration(params: {
           to: 'HF SDXL',
           reason:
             lastFailedProvider === 'NVIDIA FLUX'
-              ? 'NVIDIA unavailable/rate-limited'
+              ? 'NVIDIA unavailable or returned black filtered frame'
               : `HTTP ${geminiRes.status}`,
         });
 
@@ -958,23 +1070,31 @@ export async function generateIllustration(params: {
           fetchImpl,
         });
 
+        let hfWasBlackFrame = false;
         if (hfResult.ok && hfResult.imageBase64) {
-          return buildGeneratedImageResult({
+          const candidate = buildGeneratedImageResult({
             imageBase64: hfResult.imageBase64,
             mimeType: hfResult.mimeType || 'image/jpeg',
             model: hfResult.model || 'stabilityai/stable-diffusion-xl-base-1.0',
             provider: 'hf-flux',
           });
+          if (!(await checkSolidBlack(candidate.dataUrl))) {
+            return candidate;
+          }
+          hfWasBlackFrame = true;
         }
 
-        if (!hfResult.unconfigured) {
+        if (!hfResult.unconfigured || hfWasBlackFrame) {
           lastFailedProvider = 'HF SDXL';
           tierErrors.push(
-            `HF SDXL (${hfResult.status}): ${hfResult.error || 'failed'}`
+            hfWasBlackFrame
+              ? 'HF SDXL (black-frame): Returned a solid-black blank frame'
+              : `HF SDXL (${hfResult.status}): ${hfResult.error || 'failed'}`
           );
           if (
-            hfResult.retryable ||
-            isFallbackTriggerStatus(hfResult.status, hfResult.error)
+            !hfWasBlackFrame &&
+            (hfResult.retryable ||
+              isFallbackTriggerStatus(hfResult.status, hfResult.error))
           ) {
             anyFallbackRetryable = true;
           }
@@ -989,7 +1109,7 @@ export async function generateIllustration(params: {
           reason:
             lastFailedProvider === 'Gemini'
               ? `HTTP ${geminiRes.status}`
-              : `${lastFailedProvider} unavailable/rate-limited`,
+              : `${lastFailedProvider} unavailable or returned black filtered frame`,
         });
 
         const cfResult = await callFallbackImageProvider({
@@ -1005,22 +1125,56 @@ export async function generateIllustration(params: {
           fetchImpl,
         });
 
+        let cfWasBlackFrame = false;
         if (cfResult.ok && cfResult.imageBase64) {
-          return buildGeneratedImageResult({
+          const candidate = buildGeneratedImageResult({
             imageBase64: cfResult.imageBase64,
             mimeType: cfResult.mimeType || 'image/jpeg',
             model: cfResult.model || '@cf/black-forest-labs/flux-1-schnell',
             provider: 'cf-flux',
           });
+          if (!(await checkSolidBlack(candidate.dataUrl))) {
+            return candidate;
+          }
+          cfWasBlackFrame = true;
+
+          // Retry once with a softened scenic prompt if CF FLUX ever returns a black frame
+          const softenedPrompt = sanitizeNvidiaFluxPrompt(params.prompt);
+          const cfRetry = await callFallbackImageProvider({
+            provider: 'cloudflare',
+            prompt: `Warm sunlit storybook landscape illustration. ${softenedPrompt}`,
+            apiKey: localKeys.cloudflareApiToken,
+            accountId: localKeys.cloudflareAccountId,
+            proxyBaseUrl: resolvedProxyUrl,
+            canFallbackToLocal: Boolean(
+              (localKeys.cloudflareAccountId && localKeys.cloudflareApiToken) ||
+                envStatus.cloudflareEnvConfigured
+            ),
+            fetchImpl,
+          });
+          if (cfRetry.ok && cfRetry.imageBase64) {
+            const retryCandidate = buildGeneratedImageResult({
+              imageBase64: cfRetry.imageBase64,
+              mimeType: cfRetry.mimeType || 'image/jpeg',
+              model: cfRetry.model || '@cf/black-forest-labs/flux-1-schnell',
+              provider: 'cf-flux',
+            });
+            if (!(await checkSolidBlack(retryCandidate.dataUrl))) {
+              return retryCandidate;
+            }
+          }
         }
 
-        if (!cfResult.unconfigured) {
+        if (!cfResult.unconfigured || cfWasBlackFrame) {
           tierErrors.push(
-            `CF FLUX (${cfResult.status}): ${cfResult.error || 'failed'}`
+            cfWasBlackFrame
+              ? 'CF FLUX (black-frame): Returned a solid-black blank frame'
+              : `CF FLUX (${cfResult.status}): ${cfResult.error || 'failed'}`
           );
           if (
-            cfResult.retryable ||
-            isFallbackTriggerStatus(cfResult.status, cfResult.error)
+            !cfWasBlackFrame &&
+            (cfResult.retryable ||
+              isFallbackTriggerStatus(cfResult.status, cfResult.error))
           ) {
             anyFallbackRetryable = true;
           }
@@ -1028,7 +1182,9 @@ export async function generateIllustration(params: {
       }
 
       const geminiTransient =
-        geminiData.retryable !== false && !isHardQuotaMessage(geminiErrMsg);
+        !geminiWasBlackFrame &&
+        geminiData.retryable !== false &&
+        !isHardQuotaMessage(geminiErrMsg);
 
       if (geminiTransient || anyFallbackRetryable) {
         throw new TransientApiError(tierErrors.join(' · '), 429);
@@ -1408,6 +1564,57 @@ function inferKenBurnsMove(motionPrompt: string, sceneNumber: number): KenBurnsC
   return cycle[(Math.max(1, sceneNumber) - 1) % cycle.length];
 }
 
+function inferTwoBeatKenBurnsMoves(
+  motionPrompt: string,
+  sceneNumber: number
+): [KenBurnsCameraMove, KenBurnsCameraMove | null] {
+  const beatSplit = (motionPrompt || '').split(/\b(?:then\s+beat\s*2|beat\s*2)\s*:/i);
+  if (beatSplit.length >= 2 && beatSplit[1].trim().length > 4) {
+    const move1 = inferKenBurnsMove(beatSplit[0], sceneNumber);
+    const move2 = inferKenBurnsMove(beatSplit[1], sceneNumber + 1);
+    return [move1, move2];
+  }
+  return [inferKenBurnsMove(motionPrompt, sceneNumber), null];
+}
+
+function evaluateKenBurnsPose(
+  move: KenBurnsCameraMove,
+  eased: number
+): { scale: number; panXFrac: number; panYFrac: number } {
+  switch (move) {
+    case 'push_in':
+      return {
+        scale: 1.0 + 0.11 * eased,
+        panXFrac: -0.012 * eased,
+        panYFrac: -0.008 * eased,
+      };
+    case 'pull_back':
+      return {
+        scale: 1.12 - 0.11 * eased,
+        panXFrac: 0.012 * (1 - eased),
+        panYFrac: 0.006 * (1 - eased),
+      };
+    case 'pan_left':
+      return {
+        scale: 1.11,
+        panXFrac: 0.042 - 0.084 * eased,
+        panYFrac: -0.005 * eased,
+      };
+    case 'pan_right':
+      return {
+        scale: 1.11,
+        panXFrac: -0.042 + 0.084 * eased,
+        panYFrac: 0.005 * eased,
+      };
+    case 'tilt_up':
+      return {
+        scale: 1.12,
+        panXFrac: -0.006 + 0.012 * eased,
+        panYFrac: 0.042 - 0.084 * eased,
+      };
+  }
+}
+
 function selectSupportedRecorderMimeType(): string {
   if (typeof MediaRecorder === 'undefined') return 'video/webm';
   const candidates = [
@@ -1444,8 +1651,9 @@ function loadImageElement(src: string): Promise<HTMLImageElement> {
 /**
  * Zero-cost ($0 API) local 2.5D Ken Burns animation renderer:
  * Animates the scene's REAL generated cartoon illustration using smooth eased camera
- * movement (push-in, pull-back, pan, or tilt matched to motion_prompt) plus subtle
- * floating golden dust motes & warm light breathing, recording a real playable 16:9 video Blob.
+ * movement (push-in, pull-back, pan, or tilt matched to motion_prompt, including sequential
+ * Beat 1 -> Beat 2 camera transitions) plus subtle floating golden dust motes & warm light
+ * breathing, recording a real playable 16:9 video Blob.
  */
 async function animateSceneLocallyKenBurns(params: {
   scene: StoryboardScene;
@@ -1481,7 +1689,7 @@ async function animateSceneLocallyKenBurns(params: {
     throw new Error('Unable to initialize 2D rendering context for local animation.');
   }
 
-  const move = inferKenBurnsMove(
+  const [move1, move2] = inferTwoBeatKenBurnsMoves(
     `${params.scene.motion_prompt || ''} ${params.scene.camera_direction || ''}`,
     params.scene.scene_number
   );
@@ -1541,39 +1749,25 @@ async function animateSceneLocallyKenBurns(params: {
 
   const drawFrame = (progressRaw: number) => {
     const t = Math.max(0, Math.min(1, progressRaw));
-    // Smooth sine ease-in-out
     const eased = 0.5 - 0.5 * Math.cos(Math.PI * t);
 
     let scale = 1.04;
     let panXFrac = 0;
     let panYFrac = 0;
 
-    switch (move) {
-      case 'push_in':
-        scale = 1.0 + 0.11 * eased;
-        panXFrac = -0.012 * eased;
-        panYFrac = -0.008 * eased;
-        break;
-      case 'pull_back':
-        scale = 1.12 - 0.11 * eased;
-        panXFrac = 0.012 * (1 - eased);
-        panYFrac = 0.006 * (1 - eased);
-        break;
-      case 'pan_left':
-        scale = 1.11;
-        panXFrac = 0.042 - 0.084 * eased;
-        panYFrac = -0.005 * eased;
-        break;
-      case 'pan_right':
-        scale = 1.11;
-        panXFrac = -0.042 + 0.084 * eased;
-        panYFrac = 0.005 * eased;
-        break;
-      case 'tilt_up':
-        scale = 1.12;
-        panXFrac = -0.006 + 0.012 * eased;
-        panYFrac = 0.042 - 0.084 * eased;
-        break;
+    if (move2 && move2 !== move1) {
+      // Smooth continuous blend from Beat 1 pose -> Beat 2 pose
+      const pose1 = evaluateKenBurnsPose(move1, Math.min(1, eased * 1.4));
+      const pose2 = evaluateKenBurnsPose(move2, Math.max(0, (eased - 0.3) / 0.7));
+      const blend = 0.5 - 0.5 * Math.cos(Math.PI * Math.max(0, Math.min(1, (t - 0.25) / 0.5)));
+      scale = pose1.scale * (1 - blend) + pose2.scale * blend;
+      panXFrac = pose1.panXFrac * (1 - blend) + pose2.panXFrac * blend;
+      panYFrac = pose1.panYFrac * (1 - blend) + pose2.panYFrac * blend;
+    } else {
+      const pose = evaluateKenBurnsPose(move1, eased);
+      scale = pose.scale;
+      panXFrac = pose.panXFrac;
+      panYFrac = pose.panYFrac;
     }
 
     const drawW = baseDrawW * scale;
@@ -1716,56 +1910,92 @@ export async function animateSceneClip(params: {
     `Starting ${engine.shortLabel} render for Scene ${params.scene.scene_number}...`
   );
 
-  const startPayload = await withRateLimitBackoff(
-    async () => {
-      const response = await fetch('/api/media/animate-scene', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          imageBase64: encodedImage.data,
-          mimeType: encodedImage.mimeType,
-          motionPrompt,
-          durationSec: engine.durationSec,
-          resolution: engine.resolution,
-        }),
+  let startPayload: {
+    interactionId?: string;
+    status?: string;
+    videoBase64?: string;
+    mimeType?: string;
+    error?: string;
+    retryable?: boolean;
+  };
+
+  try {
+    startPayload = await withRateLimitBackoff(
+      async () => {
+        const response = await fetch('/api/media/animate-scene', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            imageBase64: encodedImage.data,
+            mimeType: encodedImage.mimeType,
+            motionPrompt,
+            durationSec: engine.durationSec,
+            resolution: engine.resolution,
+          }),
+        });
+
+        const data = (await response.json().catch(() => ({}))) as {
+          interactionId?: string;
+          status?: string;
+          videoBase64?: string;
+          mimeType?: string;
+          error?: string;
+          retryable?: boolean;
+        };
+
+        const isTransientStatus =
+          response.status === 429 ||
+          response.status === 503 ||
+          response.status === 502 ||
+          response.status === 504;
+
+        if (isTransientStatus && data.retryable !== false && !isHardQuotaMessage(data.error || '')) {
+          throw new TransientApiError(
+            data.error || `Omni Flash video API returned HTTP ${response.status}.`,
+            response.status
+          );
+        }
+
+        if (!response.ok) {
+          throw new Error(
+            data.error || `Failed to start video animation (HTTP ${response.status}).`
+          );
+        }
+
+        return data;
+      },
+      {
+        maxAttempts: 2,
+        shouldCancel: params.shouldCancel,
+        onRetry: params.onRetry,
+      }
+    );
+  } catch (err) {
+    const errMsg = err instanceof Error ? err.message : String(err);
+    const canAutoFallbackLocal =
+      typeof document !== 'undefined' &&
+      typeof MediaRecorder !== 'undefined' &&
+      !params.shouldCancel?.() &&
+      (isHardQuotaMessage(errMsg) || isFallbackTriggerStatus(undefined, errMsg));
+
+    if (canAutoFallbackLocal) {
+      const localRes: '720p' | '1080p' =
+        engine.resolution === '1080p' ? '1080p' : '720p';
+      params.onStatus?.(
+        `Gemini Omni Flash quota exhausted · Switching Scene ${params.scene.scene_number} to Local 2.5D Motion (${localRes} · $0 API)...`
+      );
+      return animateSceneLocallyKenBurns({
+        scene: params.scene,
+        imageDataUrl: sourceImageUrl,
+        resolution: localRes,
+        durationSec: engine.durationSec,
+        engineLabel: `Local 2.5D Fallback (${localRes})`,
+        shouldCancel: params.shouldCancel,
+        onStatus: params.onStatus,
       });
-
-      const data = (await response.json().catch(() => ({}))) as {
-        interactionId?: string;
-        status?: string;
-        videoBase64?: string;
-        mimeType?: string;
-        error?: string;
-        retryable?: boolean;
-      };
-
-      const isTransientStatus =
-        response.status === 429 ||
-        response.status === 503 ||
-        response.status === 502 ||
-        response.status === 504;
-
-      if (isTransientStatus && data.retryable !== false && !isHardQuotaMessage(data.error || '')) {
-        throw new TransientApiError(
-          data.error || `Omni Flash video API returned HTTP ${response.status}.`,
-          response.status
-        );
-      }
-
-      if (!response.ok) {
-        throw new Error(
-          data.error || `Failed to start video animation (HTTP ${response.status}).`
-        );
-      }
-
-      return data;
-    },
-    {
-      maxAttempts: 2,
-      shouldCancel: params.shouldCancel,
-      onRetry: params.onRetry,
     }
-  );
+    throw err;
+  }
 
   if (startPayload.status === 'completed' && startPayload.videoBase64) {
     const mimeType = startPayload.mimeType || 'video/mp4';

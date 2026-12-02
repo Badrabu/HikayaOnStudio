@@ -522,33 +522,145 @@ export function sanitizePresentEntities(
   return cleaned;
 }
 
+const NVIDIA_CHAT_ENDPOINT =
+  'https://integrate.api.nvidia.com/v1/chat/completions';
+const NVIDIA_FALLBACK_LLM_MODELS = [
+  'meta/llama-3.3-70b-instruct',
+  'qwen/qwen2.5-72b-instruct',
+  'meta/llama-3.1-70b-instruct',
+];
+
+function extractJsonObjectFromText(raw: string): string {
+  const trimmed = (raw || '').trim();
+  if (!trimmed) return '';
+  const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)```/i);
+  const candidate = fenced ? fenced[1].trim() : trimmed;
+  const firstBrace = candidate.indexOf('{');
+  const lastBrace = candidate.lastIndexOf('}');
+  if (firstBrace >= 0 && lastBrace > firstBrace) {
+    return candidate.slice(firstBrace, lastBrace + 1);
+  }
+  return candidate;
+}
+
+async function callNvidiaStructuredJsonFallback(
+  contents: string,
+  responseSchema: Record<string, unknown>
+): Promise<string> {
+  const apiKey = (process.env.NVIDIA_NIM_API_KEY || '').trim();
+  if (!apiKey) {
+    throw new Error('NVIDIA_NIM_API_KEY is not configured for LLM fallback.');
+  }
+
+  const schemaSummary = JSON.stringify(responseSchema).slice(0, 6000);
+  let lastError = 'NVIDIA NIM LLM fallback failed.';
+
+  for (const model of NVIDIA_FALLBACK_LLM_MODELS) {
+    try {
+      const response = await fetch(NVIDIA_CHAT_ENDPOINT, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          model,
+          temperature: 0.35,
+          max_tokens: 4096,
+          messages: [
+            {
+              role: 'system',
+              content: `You are an award-winning Islamic 2D cartoon documentary director and bilingual Classical Fusha Arabic/English scriptwriter. Strictly obey visual reverence (never depict Prophets, Angels, or major Companions). Return ONLY a single valid JSON object matching the exact schema below—no markdown fences, no prose before or after the JSON.\n\nREQUIRED JSON SCHEMA:\n${schemaSummary}`,
+            },
+            {
+              role: 'user',
+              content: contents,
+            },
+          ],
+        }),
+      });
+
+      if (!response.ok) {
+        const errText = (await response.text().catch(() => '')).slice(0, 220);
+        lastError = `NVIDIA NIM LLM (${model}) HTTP ${response.status}: ${errText}`;
+        continue;
+      }
+
+      const data = (await response.json()) as {
+        choices?: Array<{ message?: { content?: string } }>;
+      };
+      const text = extractJsonObjectFromText(data.choices?.[0]?.message?.content || '');
+      if (text) {
+        JSON.parse(text);
+        return text;
+      }
+      lastError = `NVIDIA NIM LLM (${model}) returned empty JSON.`;
+    } catch (modelErr) {
+      lastError = `NVIDIA NIM LLM (${model}): ${
+        modelErr instanceof Error ? modelErr.message : String(modelErr)
+      }`;
+    }
+  }
+
+  throw new Error(lastError);
+}
+
 async function generateStructuredJson(
   contents: string,
   responseSchema: Record<string, unknown>
 ): Promise<string> {
-  const ai = createGeminiClient('v1beta');
+  const tryGemini = async (): Promise<string> => {
+    const ai = createGeminiClient('v1beta');
 
-  const callModel = (model: string) =>
-    withRetry(() =>
-      ai.models.generateContent({
-        model,
-        contents,
-        config: {
-          systemInstruction: SYSTEM_INSTRUCTION,
-          responseMimeType: 'application/json',
-          responseSchema,
-        },
-      })
-    );
+    const callModel = (model: string) =>
+      withRetry(() =>
+        ai.models.generateContent({
+          model,
+          contents,
+          config: {
+            systemInstruction: SYSTEM_INSTRUCTION,
+            responseMimeType: 'application/json',
+            responseSchema,
+          },
+        })
+      );
+
+    try {
+      const response = await callModel(STORYBOARD_MODEL);
+      return (response.text ?? '').trim();
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (msg.includes('NOT_FOUND') || msg.includes('404')) {
+        const fallbackResponse = await callModel(FALLBACK_STORYBOARD_MODEL);
+        return (fallbackResponse.text ?? '').trim();
+      }
+      throw err;
+    }
+  };
 
   try {
-    const response = await callModel(STORYBOARD_MODEL);
-    return (response.text ?? '').trim();
+    return await tryGemini();
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes('NOT_FOUND') || msg.includes('404')) {
-      const fallbackResponse = await callModel(FALLBACK_STORYBOARD_MODEL);
-      return (fallbackResponse.text ?? '').trim();
+    const shouldFallbackToNvidia =
+      Boolean((process.env.NVIDIA_NIM_API_KEY || '').trim()) &&
+      (isHardQuotaError(msg) ||
+        msg.includes('429') ||
+        msg.includes('RESOURCE_EXHAUSTED') ||
+        msg.includes('503') ||
+        msg.includes('UNAVAILABLE') ||
+        msg.includes('GEMINI_API_KEY is not configured'));
+
+    if (shouldFallbackToNvidia) {
+      try {
+        console.warn('[storyboard] Gemini quota/unavailable — falling back to NVIDIA NIM LLM.');
+        return await callNvidiaStructuredJsonFallback(contents, responseSchema);
+      } catch (nvidiaErr) {
+        console.error(
+          '[storyboard] NVIDIA NIM LLM fallback failed:',
+          nvidiaErr instanceof Error ? nvidiaErr.message : String(nvidiaErr)
+        );
+      }
     }
     throw err;
   }
@@ -864,10 +976,114 @@ const extendedMotionSchema = {
   required: ['motion_prompt'],
 };
 
+function findNaturalArabicSplitIndex(text: string): number {
+  const words = text.trim().split(/\s+/).filter(Boolean);
+  if (words.length < 4) return Math.max(1, Math.floor(words.length / 2));
+
+  const mid = words.length / 2;
+  let bestIdx = Math.round(mid);
+  let bestScore = Number.POSITIVE_INFINITY;
+
+  for (let i = 2; i < words.length - 1; i++) {
+    const prevWord = words[i - 1];
+    const currWord = words[i];
+    const dist = Math.abs(i - mid);
+    let bonus = 0;
+    if (/[،؛.؟!:]$/.test(prevWord)) {
+      bonus = -3.0;
+    } else if (/^(وَ|فَ|ثُمَّ|ثُمّ|أَمَّا|لَكِنَّ|حَتَّى|عِنْدَمَا|بَيْنَمَا)/.test(currWord)) {
+      bonus = -1.8;
+    }
+    const score = dist + bonus;
+    if (score < bestScore) {
+      bestScore = score;
+      bestIdx = i;
+    }
+  }
+  return bestIdx;
+}
+
+function splitTextAtNaturalClause(text: string): [string, string] {
+  const words = (text || '').trim().split(/\s+/).filter(Boolean);
+  if (words.length <= 2) {
+    return [text.trim(), text.trim()];
+  }
+  const splitIdx = findNaturalArabicSplitIndex(text);
+  return [
+    words.slice(0, splitIdx).join(' ').trim(),
+    words.slice(splitIdx).join(' ').trim(),
+  ];
+}
+
+function pickComplementaryBeat2(scene: StoryboardScene, nextScene?: StoryboardScene | null): string {
+  const combined = `${scene.motion_prompt || ''} ${scene.camera_direction || ''} ${scene.image_prompt || ''}`.toLowerCase();
+
+  let cameraMove = 'slow tilt upward to reveal the surrounding architecture and twilight sky';
+  if (/tilt\s*up|crane\s*up|rise|skyward/.test(combined)) {
+    cameraMove = 'gentle horizontal pan right across the warm painted stonework';
+  } else if (/pan\s*right|track\s*right/.test(combined)) {
+    cameraMove = 'measured slow push-in toward the focal light source';
+  } else if (/push[\s-]?in|zoom\s*in|dolly\s*in/.test(combined)) {
+    cameraMove = 'graceful pull-back reveal opening up the atmospheric depth of the scene';
+  } else if (/pull[\s-]?back|zoom\s*out|wide\s+reveal/.test(combined)) {
+    cameraMove = 'steady pan left gliding along the layered foreground shadows';
+  }
+
+  const atmosphericDetails: string[] = [];
+  if (/lantern|flame|candle|fire|glow|ember|torch/.test(combined)) {
+    atmosphericDetails.push('warm lantern light flickering softly across the textured walls');
+  }
+  if (/wind|breeze|desert|sand|dune|palm|tree|leaves|robe|cloak/.test(combined)) {
+    atmosphericDetails.push('gentle desert wind rippling through robes and foliage');
+  }
+  if (/water|river|stream|garden|fountain|rain|sea|wave/.test(combined)) {
+    atmosphericDetails.push('shimmering water ripples catching burnished gold reflections');
+  }
+  if (/cave|cavern|stone|limestone|mountain|rock/.test(combined)) {
+    atmosphericDetails.push('drifting shafts of warm dust motes shifting across the carved limestone');
+  }
+  if (atmosphericDetails.length === 0) {
+    atmosphericDetails.push('floating golden dust motes and subtle painterly light breathing across the frame');
+  }
+
+  const bridgeNote = nextScene?.title_en
+    ? `, settling into a calm visual hold that bridges seamlessly into "${nextScene.title_en}"`
+    : ', holding on a calm contemplative visual cadence';
+
+  return `a ${cameraMove} while ${atmosphericDetails.slice(0, 2).join(' and ')}${bridgeNote}.`;
+}
+
+function buildDeterministicTwoBeatMotion(
+  input: ExtendMotionInput
+): ExtendedMotionResult {
+  const { scene, speakerDurationSec, nextScene } = input;
+  const cleanedExisting = scrubConflictingStyleTokens(
+    (scene.motion_prompt || scene.camera_direction || '').trim()
+  ).replace(/^Beat\s*1\s*:\s*/i, '');
+
+  const beat1 =
+    cleanedExisting ||
+    'Smooth slow push-in across the painted 2D scene with gentle atmospheric movement.';
+  const beat1Trimmed = beat1.endsWith('.') ? beat1 : `${beat1}.`;
+  const beat2 = pickComplementaryBeat2(scene, nextScene);
+
+  const [arHalf1, arHalf2] = splitTextAtNaturalClause(scene.narration_ar || '');
+  const splitSuggestion =
+    arHalf1 && arHalf2 && arHalf1 !== arHalf2
+      ? `Suggested Arabic split (~${(speakerDurationSec / 2).toFixed(1)}s each): Cut after "${arHalf1}" and open the next shot on "${arHalf2}".`
+      : `Consider splitting this ${speakerDurationSec.toFixed(1)}s Arabic narration into two consecutive ~6s shots (Wide Shot followed by Close-Up).`;
+
+  return {
+    motion_prompt: `Beat 1: ${beat1Trimmed} Then Beat 2: Transition smoothly into ${beat2}`,
+    split_suggestion: splitSuggestion,
+  };
+}
+
 /**
  * Enriches a scene's motion_prompt with a second sequential 2D cartoon action beat
  * (and optional scene-split guidance) using gemini-3.8-flash with full StoryContext
- * and adjacent scene awareness.
+ * and adjacent scene awareness. Automatically falls back to NVIDIA NIM LLM or a
+ * Story-Bible-safe two-beat director engine if Gemini quota is exhausted.
  */
 export async function extendSceneMotionPrompt(
   input: ExtendMotionInput
@@ -908,20 +1124,39 @@ TASK:
 4. Strip any photorealistic/35mm/8k/live-action/Sora/Midjourney keywords; keep pure 2D painterly cartoon animation direction.
 5. Provide a brief "split_suggestion" indicating the exact natural Arabic phrase break where this narration could optionally be split into two scenes if the director prefers two shorter cuts.`;
 
-  const rawText = await generateStructuredJson(prompt, extendedMotionSchema);
-  if (!rawText) {
-    throw new Error('Gemini returned an empty extended motion prompt.');
+  try {
+    const rawText = await generateStructuredJson(prompt, extendedMotionSchema);
+    if (!rawText) {
+      throw new Error('Gemini returned an empty extended motion prompt.');
+    }
+
+    const parsed = JSON.parse(rawText) as ExtendedMotionResult;
+    const cleanedMotion =
+      scrubConflictingStyleTokens(parsed.motion_prompt || '') || scene.motion_prompt;
+    const cleanedSplit = parsed.split_suggestion?.trim() || undefined;
+
+    return {
+      motion_prompt: cleanedMotion,
+      split_suggestion: cleanedSplit,
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaOrUnavailable =
+      isHardQuotaError(msg) ||
+      msg.includes('429') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('503') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.includes('GEMINI_API_KEY is not configured');
+
+    if (isQuotaOrUnavailable) {
+      console.warn(
+        '[extend-motion] Cloud LLM quota exhausted — using Story-Bible-aware two-beat motion director fallback.'
+      );
+      return buildDeterministicTwoBeatMotion(input);
+    }
+    throw err;
   }
-
-  const parsed = JSON.parse(rawText) as ExtendedMotionResult;
-  const cleanedMotion =
-    scrubConflictingStyleTokens(parsed.motion_prompt || '') || scene.motion_prompt;
-  const cleanedSplit = parsed.split_suggestion?.trim() || undefined;
-
-  return {
-    motion_prompt: cleanedMotion,
-    split_suggestion: cleanedSplit,
-  };
 }
 
 export interface SplitSceneInput {
@@ -948,6 +1183,76 @@ const splitSceneResponseSchema = {
     scene_b: sceneSchema,
   },
 };
+
+function buildDeterministicSceneSplit(
+  input: SplitSceneInput,
+  activeStyleSuffix: string,
+  targetHalfSec: number
+): SplitSceneResult {
+  const { scene, storyContext, nextScene } = input;
+  const [arA, arB] = splitTextAtNaturalClause(scene.narration_ar || '');
+  const [enA, enB] = splitTextAtNaturalClause(scene.narration_en || '');
+  const baseImageCore = scrubConflictingStyleTokens(scene.image_prompt || '').replace(
+    activeStyleSuffix,
+    ''
+  ).trim();
+  const baseMotion = scrubConflictingStyleTokens(scene.motion_prompt || '') ||
+    'Smooth slow push-in across the painted 2D scene with gentle atmospheric movement.';
+  const beat2Motion = `Beat 1: Gentle close-up progression focusing on tactile lighting and foreground detail. Then Beat 2: ${pickComplementaryBeat2(scene, nextScene)}`;
+  const sanitizedEntities = sanitizePresentEntities(
+    scene.present_entities,
+    storyContext?.storyBible
+  );
+  const clampedDur = Math.max(5, Math.min(6, targetHalfSec));
+
+  return {
+    scene_a: {
+      ...scene,
+      scene_number: scene.scene_number,
+      title_en: `${scene.title_en} (Part 1)`,
+      title_ar: scene.title_ar ? `${scene.title_ar} (١)` : scene.title_ar,
+      duration_sec: clampedDur,
+      narration_ar: arA || scene.narration_ar,
+      narration_en: enA || scene.narration_en,
+      camera_direction: `Wide establishing shot — ${scene.camera_direction || 'slow push-in'}`,
+      image_prompt: enforceStyleLock(
+        `Wide establishing 2D cartoon frame: ${baseImageCore}`,
+        activeStyleSuffix
+      ),
+      motion_prompt: baseMotion,
+      present_entities: sanitizedEntities,
+      artwork_url: scene.artwork_url,
+      video_url: undefined,
+      video_blob: undefined,
+      video_mime_type: undefined,
+      video_duration_sec: undefined,
+      split_suggestion: undefined,
+    },
+    scene_b: {
+      ...scene,
+      scene_number: scene.scene_number + 1,
+      title_en: `${scene.title_en} (Part 2)`,
+      title_ar: scene.title_ar ? `${scene.title_ar} (٢)` : scene.title_ar,
+      duration_sec: clampedDur,
+      narration_ar: arB || scene.narration_ar,
+      narration_en: enB || scene.narration_en,
+      camera_direction: 'Intimate medium close-up detail shot with subtle atmospheric drift',
+      image_prompt: enforceStyleLock(
+        `Medium close-up complementary angle emphasizing lighting, hands/silhouettes, and architectural texture: ${baseImageCore}`,
+        activeStyleSuffix
+      ),
+      motion_prompt: beat2Motion,
+      present_entities: sanitizedEntities,
+      artwork_url: undefined,
+      image_provider: undefined,
+      video_url: undefined,
+      video_blob: undefined,
+      video_mime_type: undefined,
+      video_duration_sec: undefined,
+      split_suggestion: undefined,
+    },
+  };
+}
 
 /**
  * Splits a single storyboard scene into TWO cohesive sequential scenes using gemini-3.8-flash,
@@ -1003,48 +1308,67 @@ STRICT SPLIT REQUIREMENTS:
 4. Strictly obey Visual Reverence: NEVER depict Prophets, Angels, or major Companions.
 5. Set scene_a.scene_number = ${scene.scene_number}, scene_b.scene_number = ${scene.scene_number + 1}, keep act = "${scene.act}" and chapter_title = "${scene.chapter_title}" on both, and set duration_sec near ${Math.min(6, targetHalfSec)} (5–6s) for each half.`;
 
-  const rawText = await generateStructuredJson(prompt, splitSceneResponseSchema);
-  if (!rawText) {
-    throw new Error('Gemini returned an empty scene split response.');
+  try {
+    const rawText = await generateStructuredJson(prompt, splitSceneResponseSchema);
+    if (!rawText) {
+      throw new Error('Gemini returned an empty scene split response.');
+    }
+
+    const parsed = JSON.parse(rawText) as SplitSceneResult;
+    if (!parsed?.scene_a || !parsed?.scene_b) {
+      throw new Error('Gemini did not return both split scenes (scene_a and scene_b).');
+    }
+
+    const normalizeSplitHalf = (
+      half: StoryboardScene,
+      sceneNumber: number,
+      fallbackTitleSuffix: string
+    ): StoryboardScene => ({
+      ...half,
+      scene_number: sceneNumber,
+      act: half.act || scene.act,
+      chapter_title: half.chapter_title?.trim() || scene.chapter_title,
+      title_en: half.title_en?.trim() || `${scene.title_en} (${fallbackTitleSuffix})`,
+      title_ar: half.title_ar?.trim() || scene.title_ar,
+      duration_sec: Math.max(4, Math.min(8, Number(half.duration_sec) || Math.min(6, targetHalfSec))),
+      narration_en: half.narration_en?.trim() || scene.narration_en,
+      narration_ar: half.narration_ar?.trim() || scene.narration_ar,
+      camera_direction: half.camera_direction?.trim() || scene.camera_direction,
+      sound_design: half.sound_design?.trim() || scene.sound_design,
+      image_prompt: enforceStyleLock(half.image_prompt || scene.image_prompt, activeStyleSuffix),
+      motion_prompt:
+        scrubConflictingStyleTokens(half.motion_prompt || '') || scene.motion_prompt,
+      reverence_note: half.reverence_note?.trim() || scene.reverence_note,
+      present_entities: sanitizePresentEntities(
+        half.present_entities,
+        storyContext?.storyBible
+      ),
+      is_hero_clip: Boolean(scene.is_hero_clip),
+      animation_engine: scene.animation_engine,
+      split_suggestion: undefined,
+    });
+
+    return {
+      scene_a: normalizeSplitHalf(parsed.scene_a, scene.scene_number, 'Part 1'),
+      scene_b: normalizeSplitHalf(parsed.scene_b, scene.scene_number + 1, 'Part 2'),
+    };
+  } catch (err: unknown) {
+    const msg = err instanceof Error ? err.message : String(err);
+    const isQuotaOrUnavailable =
+      isHardQuotaError(msg) ||
+      msg.includes('429') ||
+      msg.includes('RESOURCE_EXHAUSTED') ||
+      msg.includes('503') ||
+      msg.includes('UNAVAILABLE') ||
+      msg.includes('GEMINI_API_KEY is not configured');
+
+    if (isQuotaOrUnavailable) {
+      console.warn(
+        '[split-scene] Cloud LLM quota exhausted — using natural Arabic clause splitter fallback.'
+      );
+      return buildDeterministicSceneSplit(input, activeStyleSuffix, targetHalfSec);
+    }
+    throw err;
   }
-
-  const parsed = JSON.parse(rawText) as SplitSceneResult;
-  if (!parsed?.scene_a || !parsed?.scene_b) {
-    throw new Error('Gemini did not return both split scenes (scene_a and scene_b).');
-  }
-
-  const normalizeSplitHalf = (
-    half: StoryboardScene,
-    sceneNumber: number,
-    fallbackTitleSuffix: string
-  ): StoryboardScene => ({
-    ...half,
-    scene_number: sceneNumber,
-    act: half.act || scene.act,
-    chapter_title: half.chapter_title?.trim() || scene.chapter_title,
-    title_en: half.title_en?.trim() || `${scene.title_en} (${fallbackTitleSuffix})`,
-    title_ar: half.title_ar?.trim() || scene.title_ar,
-    duration_sec: Math.max(4, Math.min(8, Number(half.duration_sec) || Math.min(6, targetHalfSec))),
-    narration_en: half.narration_en?.trim() || scene.narration_en,
-    narration_ar: half.narration_ar?.trim() || scene.narration_ar,
-    camera_direction: half.camera_direction?.trim() || scene.camera_direction,
-    sound_design: half.sound_design?.trim() || scene.sound_design,
-    image_prompt: enforceStyleLock(half.image_prompt || scene.image_prompt, activeStyleSuffix),
-    motion_prompt:
-      scrubConflictingStyleTokens(half.motion_prompt || '') || scene.motion_prompt,
-    reverence_note: half.reverence_note?.trim() || scene.reverence_note,
-    present_entities: sanitizePresentEntities(
-      half.present_entities,
-      storyContext?.storyBible
-    ),
-    is_hero_clip: Boolean(scene.is_hero_clip),
-    animation_engine: scene.animation_engine,
-    split_suggestion: undefined,
-  });
-
-  return {
-    scene_a: normalizeSplitHalf(parsed.scene_a, scene.scene_number, 'Part 1'),
-    scene_b: normalizeSplitHalf(parsed.scene_b, scene.scene_number + 1, 'Part 2'),
-  };
 }
 
