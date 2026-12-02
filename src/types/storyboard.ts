@@ -77,6 +77,24 @@ STRICT EDITORIAL & VISUAL RULES:
 
 export type StoryAct = 'Hook' | 'Setup' | 'Turning Point' | 'Climax' | 'Reflection';
 
+export const CAMERA_MOVES = [
+  'push_in',
+  'pull_back',
+  'pan_left',
+  'pan_right',
+  'tilt_up',
+] as const;
+
+export type CameraMove = (typeof CAMERA_MOVES)[number];
+
+export const CAMERA_MOVE_LABELS: Record<CameraMove, string> = {
+  push_in: 'Slow push-in',
+  pull_back: 'Slow pull-back',
+  pan_left: 'Pan left',
+  pan_right: 'Lateral pan',
+  tilt_up: 'Tilt up',
+};
+
 export type ImageProviderId = 'gemini' | 'nvidia-flux' | 'hf-flux' | 'cf-flux';
 
 export function getImageProviderBadgeLabel(
@@ -140,6 +158,10 @@ export interface StoryboardScene {
   sound_design: string;
   image_prompt: string;
   motion_prompt: string;
+  /** Camera the episode cut and local Ken Burns path should use. */
+  camera_move?: CameraMove;
+  /** When set, camera planning will not rewrite this scene's motion prompt. */
+  prompt_locked?: boolean;
   reverence_note: string;
   present_entities?: string[];
   is_hero_clip?: boolean;

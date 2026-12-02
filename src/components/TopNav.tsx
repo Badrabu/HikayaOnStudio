@@ -34,7 +34,7 @@ export function TopNav({
 }: TopNavProps) {
   return (
     <header className="sticky top-0 z-40 border-b border-white/[0.08] bg-[#0B0D14]/92 backdrop-blur-md">
-      <div className="mx-auto flex max-w-[1360px] items-center justify-between gap-4 px-6 py-4">
+      <div className="mx-auto flex max-w-[1360px] min-w-0 flex-wrap items-center justify-between gap-3 px-4 py-4 sm:px-6">
         <button
           type="button"
           onClick={() => onSelectTab('storyboard')}
@@ -72,7 +72,7 @@ export function TopNav({
           })}
         </nav>
 
-        <div className="flex items-center gap-2 shrink-0">
+        <div className="flex min-w-0 flex-wrap items-center justify-end gap-2">
           <button
             type="button"
             onClick={onOpenApiSettings}
@@ -117,7 +117,7 @@ export function TopNav({
             ) : (
               <FolderOpen className="h-3.5 w-3.5" aria-hidden="true" />
             )}
-            <span className="max-w-[170px] truncate">
+            <span className="hidden max-w-[170px] truncate sm:inline">
               {baseDriveFolderName
                 ? `Drive: ${baseDriveFolderName}`
                 : 'Select Base Drive Folder'}

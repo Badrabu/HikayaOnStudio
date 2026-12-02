@@ -47,7 +47,9 @@ import { HeroSection } from './components/HeroSection';
 import { ImportJsonModal } from './components/ImportJsonModal';
 import { ParableComposerModal } from './components/ParableComposerModal';
 import { RawStoryInputSection } from './components/RawStoryInputSection';
+import { AnimaticPlayer } from './components/AnimaticPlayer';
 import { SceneCard } from './components/SceneCard';
+import { applyCameraPlan } from './media/shotDirector';
 import { SceneLightbox } from './components/SceneLightbox';
 import { ShortsCutView } from './components/ShortsCutView';
 import {
@@ -116,6 +118,7 @@ export default function App() {
     countConfiguredFallbackProviders()
   );
   const [lightboxSceneNumber, setLightboxSceneNumber] = useState<number | null>(null);
+  const [approvedCutSignature, setApprovedCutSignature] = useState<string | null>(null);
   const [copiedChapters, setCopiedChapters] = useState(false);
 
   // Local Google Drive Base Folder handle (File System Access API with automatic ZIP fallback)
@@ -757,6 +760,20 @@ export default function App() {
     }
   };
 
+  const cutSignature = storyboard.scenes
+    .map((scene) => `${scene.scene_number}:${scene.duration_sec}:${scene.narration_ar}`)
+    .join('|');
+  const cutApproved = approvedCutSignature === cutSignature;
+
+  const patchScene = (sceneNumber: number, patch: Partial<StoryboardScene>) => {
+    setStoryboard((prev) => ({
+      ...prev,
+      scenes: prev.scenes.map((scene) =>
+        scene.scene_number === sceneNumber ? { ...scene, ...patch } : scene
+      ),
+    }));
+  };
+
   const handleAnimateScene = async (
     scene: StoryboardScene,
     engineOverride?: AnimationEngineId
@@ -764,6 +781,12 @@ export default function App() {
     setToastError(null);
     const chosenEngineId = engineOverride || scene.animation_engine || animationEngine;
     const activeEngine = getAnimationEngineOption(chosenEngineId);
+    if (activeEngine.provider === 'gemini-omni' && !cutApproved) {
+      setToastError(
+        'Play the episode cut and approve it before an Omni clip. Local Ken Burns can still render this scene.'
+      );
+      return;
+    }
     setAnimatingVideoScene(scene.scene_number);
     setAnimationStatusByScene((prev) => ({
       ...prev,
@@ -851,6 +874,12 @@ export default function App() {
 
   const handleBatchAnimateScenes = async () => {
     setToastError(null);
+    if (getAnimationEngineOption(animationEngine).provider === 'gemini-omni' && !cutApproved) {
+      setToastError(
+        'Play the episode cut and approve it before Omni animation. Local Ken Burns can still render.'
+      );
+      return;
+    }
     cancelMediaBatchRef.current = false;
 
     const explicitHeroClips = storyboard.scenes.filter((s) => Boolean(s.is_hero_clip));
@@ -1278,6 +1307,28 @@ export default function App() {
               onOpenComposer={() => setIsComposerOpen(true)}
               onJumpToShorts={() => setActiveTab('shorts')}
             />
+
+            <section className="mx-auto max-w-[1360px] px-6 pt-6">
+              <AnimaticPlayer
+                storyboard={storyboard}
+                audioUrlByScene={Object.fromEntries(
+                  storyboard.scenes.map((scene) => [
+                    scene.scene_number,
+                    cachedClips[`${scene.scene_number}-ar`]?.dataUrl,
+                  ])
+                )}
+                cutApproved={cutApproved}
+                omniSelected={getAnimationEngineOption(animationEngine).provider === 'gemini-omni'}
+                onApplyCameras={() => setStoryboard((prev) => applyCameraPlan(prev))}
+                onToggleHero={(scene) =>
+                  patchScene(scene.scene_number, { is_hero_clip: !scene.is_hero_clip })
+                }
+                onToggleLock={(scene) =>
+                  patchScene(scene.scene_number, { prompt_locked: !scene.prompt_locked })
+                }
+                onApproveCut={() => setApprovedCutSignature(cutSignature)}
+              />
+            </section>
 
             {/* Storyboard Sequence Section */}
             <section className="mx-auto max-w-[1360px] px-6 pt-4 pb-16 space-y-6">

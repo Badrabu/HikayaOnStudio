@@ -58,6 +58,37 @@
   background: rgba(217, 155, 38, 0.45);
 }
 
+@keyframes hikaya-push-in {
+  from { transform: scale(1) translate3d(0, 0, 0); }
+  to { transform: scale(1.12) translate3d(-1.2%, -0.8%, 0); }
+}
+
+@keyframes hikaya-pull-back {
+  from { transform: scale(1.12) translate3d(1.2%, 0.6%, 0); }
+  to { transform: scale(1) translate3d(0, 0, 0); }
+}
+
+@keyframes hikaya-pan-left {
+  from { transform: scale(1.12) translate3d(4%, 0, 0); }
+  to { transform: scale(1.12) translate3d(-4%, 0, 0); }
+}
+
+@keyframes hikaya-pan-right {
+  from { transform: scale(1.12) translate3d(-4%, 0, 0); }
+  to { transform: scale(1.12) translate3d(4%, 0, 0); }
+}
+
+@keyframes hikaya-tilt-up {
+  from { transform: scale(1.14) translate3d(0, 4%, 0); }
+  to { transform: scale(1.14) translate3d(0, -4%, 0); }
+}
+
+.hikaya-cam-push_in { animation-name: hikaya-push-in; animation-timing-function: linear; animation-fill-mode: forwards; }
+.hikaya-cam-pull_back { animation-name: hikaya-pull-back; animation-timing-function: linear; animation-fill-mode: forwards; }
+.hikaya-cam-pan_left { animation-name: hikaya-pan-left; animation-timing-function: linear; animation-fill-mode: forwards; }
+.hikaya-cam-pan_right { animation-name: hikaya-pan-right; animation-timing-function: linear; animation-fill-mode: forwards; }
+.hikaya-cam-tilt_up { animation-name: hikaya-tilt-up; animation-timing-function: linear; animation-fill-mode: forwards; }
+
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,
