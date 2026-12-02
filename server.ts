@@ -14,6 +14,7 @@ import {
   splitStoryboardSceneIntoTwo,
   withRetry,
 } from './services/storyboardService.ts';
+import { StoryFileValidationError, textToStoryFile } from './services/storyFileService.ts';
 import {
   type StoryContext,
   type StoryPacingMode,
@@ -394,6 +395,30 @@ async function startServer() {
 
       res.json({ storyboard });
     } catch (err) {
+      const mapped = mapGeminiError(err);
+      res.status(mapped.status).json({ error: mapped.message });
+    }
+  });
+
+  app.post('/api/story/to-story-file', async (req, res) => {
+    try {
+      const text = typeof req.body?.text === 'string' ? req.body.text.trim() : '';
+      if (text.length < 8) {
+        res.status(400).json({
+          error: 'Paste a story of at least 8 characters before building a story file.',
+        });
+        return;
+      }
+      const storyFile = await textToStoryFile(text);
+      res.json({ storyFile });
+    } catch (err) {
+      if (err instanceof StoryFileValidationError) {
+        res.status(422).json({
+          error: 'The story file did not match the schema after one retry.',
+          issues: err.issues,
+        });
+        return;
+      }
       const mapped = mapGeminiError(err);
       res.status(mapped.status).json({ error: mapped.message });
     }

@@ -47,6 +47,7 @@ import { HeroSection } from './components/HeroSection';
 import { ImportJsonModal } from './components/ImportJsonModal';
 import { ParableComposerModal } from './components/ParableComposerModal';
 import { RawStoryInputSection } from './components/RawStoryInputSection';
+import { StoryFilePanel } from './components/StoryFilePanel';
 import { AnimaticPlayer } from './components/AnimaticPlayer';
 import { SceneCard } from './components/SceneCard';
 import { applyCameraPlan } from './media/shotDirector';
@@ -1334,6 +1335,10 @@ export default function App() {
             <section className="mx-auto max-w-[1360px] px-6 pt-4 pb-16 space-y-6">
               {/* Inline Paste Raw Story / Hadith Input */}
               <RawStoryInputSection onGenerated={handleStoryboardGenerated} />
+              <StoryFilePanel
+                animationEngine={animationEngine}
+                onUseStory={handleStoryboardGenerated}
+              />
 
               {/* Arabic-Only Audio & Versioned DaVinci Resolve Export Bar */}
               <AudioEngineBar
